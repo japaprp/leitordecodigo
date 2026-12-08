@@ -19,7 +19,7 @@ jobs:
   apk-lab:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       CI: 'true'
       EXPO_NO_TELEMETRY: '1'
@@ -60,6 +60,7 @@ jobs:
           expo['android']['allowBackup'] = False
           expo['android']['blockedPermissions'] = sorted(set(expo['android'].get('blockedPermissions', [])) | {'android.permission.INTERNET'})
           expo.setdefault('updates', {})['enabled'] = False
+          expo.setdefault('extra', {})['leitorLabFixture'] = True
           p.write_text(json.dumps(cfg, indent=2) + '\n')
           source = pathlib.Path('src/data/storage/localDb.ts')
           ts = source.read_text()
@@ -71,6 +72,192 @@ jobs:
           assert cfg.count("environment: 'production'") == 1
           source.write_text(ts[:start] + cfg.replace("environment: 'production'", "environment: 'sandbox'") + ts[end:])
           PY
+          cat > index.ts <<'LEITOR_LAB_TS'
+          // Emulator-only entry point. Copy to index.ts solely inside the disposable LAB build.
+          import axios, { type AxiosResponse } from 'axios';
+          import { registerRootComponent } from 'expo';
+          import { openDatabaseSync } from 'expo-sqlite';
+          import React, { useEffect, useState } from 'react';
+          import { Text, View } from 'react-native';
+          import type { ModuleToggles, OrderPayload } from './src/core/types/models';
+          declare function require(path: string): unknown;
+          const LAB_APP_ID = 'dev.amorim.leitorlab';
+          const TENANT = 'leitor_lab_fixture';
+          const BASE = 'https://leitor-lab.invalid';
+          const ENDPOINT = '/operacao/pedidos/sincronizar';
+          const FAKE_BEARER = 'explicitly-fake-lab-fixture';
+          const EXTERNAL_ID = 'LAB-ORDER-ONE';
+          const ITEM = { produtoId: 'fixture-leitor-sku', quantidade: 0.75 };
+          const WAIT = 'LAB_WAIT_ACK pending=1 accepted=1 attempts=1';
+          const PASS = 'LAB_PASS pending=0 recovered=1 accepted=1 attempts=2 sameClientId=1 history=1';
+          const caps: ModuleToggles = {
+            scanner: true, stockFlow: false, serviceFlow: false, tableField: false,
+            kitchenRouting: false, tableClose: false, favorites: false, topSelling: false,
+            history: true, manualCode: false,
+          };
+          let started = false;
+          const allowedFailureCodes = new Set(['BUILD_GATE','EMPTY_FIRST_BOOT','RESTART_STATE','SCOPE','BODY','QUEUE','HISTORY',
+            'INITIAL_ACCEPT','UNEXPECTED_REPLAY','SYNC_SUMMARY','RECOVERED_QUEUE','RECOVERED_HISTORY','RECOVERED_FIXTURE','FIRST_ACK','INTERNAL']);
+          function ensure(condition: unknown, code: string): asserts condition {
+            if (!condition) throw new Error(code);
+          }
+          
+          async function exercise(report: (message: string) => void): Promise<void> {
+            // Static Metro import from the disposable copy. CI separately verifies the actual native APK applicationId.
+            const config = (require('./app.json') as { expo?: { android?: { package?: string }; extra?: { leitorLabFixture?: boolean } } }).expo;
+            ensure(config?.android?.package === LAB_APP_ID && config.extra?.leitorLabFixture === true, 'BUILD_GATE');
+            // Fail closed before loading any application/store code; the fixture adapter replaces
+            // this blocker only after the isolated tenant and durable prerequisites are ready.
+            axios.defaults.adapter = async () => { throw new Error('SCOPE'); };
+            const { useAppStore } = require('./src/core/store') as typeof import('./src/core/store');
+            const { defaultIntegrationConfig, getPendingCount, initDb, listHistory, listQueue, saveAdminTenantConfig } =
+              require('./src/data/storage/localDb') as typeof import('./src/data/storage/localDb');
+            const db = openDatabaseSync('leitor_fixture_trace.db');
+            db.execSync('PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS accepted (singleton INTEGER PRIMARY KEY CHECK(singleton=1), key TEXT NOT NULL, raw TEXT NOT NULL, external_id TEXT NOT NULL, attempts INTEGER NOT NULL);');
+            initDb();
+            type Accepted = { key: string; raw: string; external_id: string; attempts: number };
+            const accepted = () => db.getFirstSync<Accepted>('SELECT key, raw, external_id, attempts FROM accepted WHERE singleton = 1');
+            const count = () => db.getFirstSync<{ n: number }>('SELECT COUNT(*) AS n FROM accepted')?.n;
+            const first = accepted();
+            const restarting = first !== null;
+          
+            // This contactless lab tenant exists only in the emulator's application namespace.
+            const integration = defaultIntegrationConfig();
+            saveAdminTenantConfig({
+              tenantId: TENANT,
+              tenantName: 'LAB fixture only',
+              licenseKey: 'LAB-FIXTURE-NOT-A-LICENSE',
+              expiresAt: '2099-01-01T00:00:00.000Z',
+              moduleCaps: caps,
+              integrationConfig: {
+                ...integration,
+                enabled: true,
+                environment: 'sandbox',
+                productionBaseUrl: '',
+                sandboxBaseUrl: BASE,
+                baseUrl: '',
+                authType: 'bearer',
+                bearerToken: FAKE_BEARER,
+                apiKey: '',
+                endpoints: { ...integration.endpoints, sendOrder: ENDPOINT },
+              },
+            });
+          
+            const pendingKey = () => {
+              const queued = listQueue(TENANT);
+              ensure(queued.length === 1 && queued[0].attempts === 0, 'QUEUE');
+              const payload = JSON.parse(queued[0].payload) as OrderPayload;
+              ensure(payload.tenantId === TENANT && payload.items.length === 1 &&
+                payload.items[0].productId === ITEM.produtoId && payload.items[0].quantity === ITEM.quantidade, 'QUEUE');
+              ensure(!queued[0].payload.includes(FAKE_BEARER), 'QUEUE');
+              const history = listHistory(TENANT);
+              ensure(history.length === 1 && history[0].status === 'pending' && !history[0].external_id &&
+                (JSON.parse(history[0].payload) as OrderPayload).clientOrderId === payload.clientOrderId, 'HISTORY');
+              return payload.clientOrderId;
+            };
+            if (restarting) {
+              ensure(first.attempts === 1 && first.external_id === EXTERNAL_ID && first.key === pendingKey(), 'RESTART_STATE');
+            } else {
+              ensure(count() === 0 && listQueue(TENANT).length === 0 && listHistory(TENANT).length === 0, 'EMPTY_FIRST_BOOT');
+            }
+          
+            // The in-process Axios adapter never invokes a platform/network adapter for any request.
+            axios.defaults.adapter = async request => {
+              try {
+                ensure(request.method === 'post' && request.url === BASE + ENDPOINT &&
+                  request.headers.get('Authorization') === 'Bearer ' + FAKE_BEARER, 'SCOPE');
+                ensure(typeof request.data === 'string', 'BODY');
+                const wire: unknown = JSON.parse(request.data);
+                ensure(typeof wire === 'object' && wire !== null, 'BODY');
+                const body = wire as { clientOrderId?: string; items?: unknown; tableId?: unknown };
+                ensure(typeof body.clientOrderId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(body.clientOrderId)
+                  && JSON.stringify(body.items) === JSON.stringify([ITEM]) && body.tableId === undefined, 'BODY');
+                const key = pendingKey();
+                ensure(body.clientOrderId === key, 'QUEUE');
+                const raw = request.data;
+          
+                if (!restarting) {
+                  ensure(count() === 0, 'INITIAL_ACCEPT');
+                  db.withTransactionSync(() => {
+                    db.runSync('INSERT INTO accepted(singleton, key, raw, external_id, attempts) VALUES (1, ?, ?, ?, 1)',
+                      [key, raw, EXTERNAL_ID]);
+                  });
+                  const observed = accepted();
+                  ensure(count() === 1 && observed?.key === key && observed.attempts === 1, 'INITIAL_ACCEPT');
+                  report(WAIT);
+                  // No acknowledgment. Android force-stop must end this process while the queue is durable.
+                  return new Promise<AxiosResponse>(() => {});
+                }
+          
+                const seen = accepted();
+                ensure(count() === 1 && seen?.attempts === 1 && seen.raw === raw && seen.key === key, 'UNEXPECTED_REPLAY');
+                db.runSync('UPDATE accepted SET attempts = attempts + 1 WHERE singleton = 1');
+                return {
+                  data: { id: seen.external_id, duplicate: true }, status: 200, statusText: 'OK',
+                  headers: {}, config: request,
+                };
+              } catch (error) {
+                fail(error, report);
+                throw error;
+              }
+            };
+          
+            useAppStore.setState({
+              operator: { id: 'lab-operator', name: 'LAB', role: 'cashier', token: 'LAB-LOCAL', tenantId: TENANT },
+              tenant: {
+                tenantId: TENANT, tenantName: 'LAB fixture only', licenseKey: 'LAB-FIXTURE-NOT-A-LICENSE',
+                licenseStatus: 'active', expiresAt: '2099-01-01T00:00:00.000Z', moduleCaps: caps,
+                features: { scannerMode: true, waiterMode: false, historyMode: true, manualCode: false },
+              },
+              session: { storeId: 'lab-store', sessionId: 'lab-session' },
+              mode: 'scanner',
+              moduleToggles: caps,
+              items: restarting ? [] : [{
+                barcode: 'LAB-CODE', sku: ITEM.produtoId, productId: ITEM.produtoId, name: 'LAB item',
+                unitPrice: 8, stock: 10, quantity: ITEM.quantidade, subtotal: 6,
+                scannedAt: '2026-01-01T00:00:00Z',
+              }],
+            });
+            if (!restarting) {
+              await useAppStore.getState().sendCurrentOrder();
+              throw new Error('FIRST_ACK');
+            }
+          
+            const summary = await useAppStore.getState().syncPending();
+            ensure(summary.duplicates === 1 && summary.synced === 0 && summary.failed === 0, 'SYNC_SUMMARY');
+            ensure(getPendingCount(TENANT) === 0 && listQueue(TENANT).length === 0, 'RECOVERED_QUEUE');
+            const history = listHistory(TENANT);
+            ensure(history.length === 1 && history[0].status === 'sent' && history[0].external_id === EXTERNAL_ID &&
+              (JSON.parse(history[0].payload) as OrderPayload).clientOrderId === first.key, 'RECOVERED_HISTORY');
+            const done = accepted();
+            ensure(count() === 1 && done?.attempts === 2 && done.key === first.key && done.external_id === EXTERNAL_ID, 'RECOVERED_FIXTURE');
+            report(PASS);
+          }
+          
+          function fail(error: unknown, report: (message: string) => void) {
+            const why = error instanceof Error && allowedFailureCodes.has(error.message) ? error.message : 'INTERNAL';
+            report('LAB_FAIL ' + why);
+          }
+          
+          function FixtureApp() {
+            const [status, setStatus] = useState('LAB_START');
+            useEffect(() => {
+              if (started) return;
+              started = true;
+              let failed = false;
+              const report = (next: string) => {
+                if (failed) return;
+                failed = next.startsWith('LAB_FAIL ');
+                setStatus(next);
+              };
+              void exercise(report).catch(error => fail(error, report));
+            }, []);
+            return React.createElement(View, { style: { flex: 1, justifyContent: 'center', padding: 20 } },
+              React.createElement(Text, { testID: 'leitor-lab-evidence', accessibilityLabel: status }, status));
+          }
+          
+          registerRootComponent(FixtureApp);
+          LEITOR_LAB_TS
           npm ci --no-audit --no-fund
           ./node_modules/.bin/expo prebuild --platform android --no-install
       - name: Compilar APK fechado no runner, sem publicar
@@ -112,4 +299,98 @@ jobs:
           bundle_files="$(unzip -Z1 "$apk")"
           grep -qx 'assets/index.android.bundle' <<<"$bundle_files"
           sha256sum "$apk"
-          rm -f -- "$apk"
+
+      - name: Testar recuperação nativa no emulador isolado
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK missing}}"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/leitor-offline-avd"
+          export ANDROID_SERIAL=emulator-5556
+          avd_id="leitor_lab_ci"
+          image="system-images;android-35;google_apis;x86_64"
+          bin="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin"
+          if [[ ! -x "$bin/sdkmanager" ]]; then
+            candidate="$(find "$ANDROID_SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+            test -n "$candidate"
+            bin="$(dirname "$candidate")"
+          fi
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+          "$bin/sdkmanager" "emulator" "$image" >"$RUNNER_TEMP/leitor-sdk.log"
+          mkdir -p "$ANDROID_AVD_HOME"
+          "$bin/avdmanager" create avd --force -n "$avd_id" -k "$image" --device "pixel_5" <<< no >/dev/null
+          adb="$ANDROID_SDK_ROOT/platform-tools/adb"
+          emu="$ANDROID_SDK_ROOT/emulator/emulator"
+          "$emu" -accel-check
+          cleanup() {
+            "$adb" -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true
+            if [[ -n "${emulator_pid:-}" ]]; then kill "$emulator_pid" >/dev/null 2>&1 || true; fi
+            rm -f -- "$apk"
+          }
+          apk="$RUNNER_TEMP/leitor-android-lab/android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          trap cleanup EXIT
+          "$emu" -avd "$avd_id" -port 5556 -no-window -no-audio -no-snapshot -no-boot-anim -wipe-data -gpu swiftshader_indirect -accel on >"$RUNNER_TEMP/leitor-emulator.log" 2>&1 &
+          emulator_pid=$!
+          timeout 100 "$adb" -s "$ANDROID_SERIAL" wait-for-device
+          booted=0
+          for _ in {1..90}; do
+            if [[ "$("$adb" -s "$ANDROID_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; then booted=1; break; fi
+            sleep 2
+          done
+          [[ "$booted" == 1 ]]
+          "$adb" -s "$ANDROID_SERIAL" shell svc wifi disable
+          "$adb" -s "$ANDROID_SERIAL" shell svc data disable
+          "$adb" -s "$ANDROID_SERIAL" shell input keyevent 82
+          "$adb" -s "$ANDROID_SERIAL" install "$apk" >/dev/null
+          component="$("$adb" -s "$ANDROID_SERIAL" shell cmd package resolve-activity --brief "$LAB_APP_ID" | tail -n 1 | tr -d "\r")"
+          [[ "$component" == "$LAB_APP_ID/"* ]]
+          ui="$RUNNER_TEMP/leitor-ui.xml"
+          wait_marker() {
+            local expected="$1" result
+            for _ in {1..26}; do
+              rm -f -- "$ui"
+              if timeout 7 "$adb" -s "$ANDROID_SERIAL" shell uiautomator dump /data/local/tmp/leitor-ui.xml >/dev/null 2>&1; then
+                "$adb" -s "$ANDROID_SERIAL" exec-out cat /data/local/tmp/leitor-ui.xml >"$ui"
+                result="$(python3 - "$ui" "$expected" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          try:
+              root=ET.parse(sys.argv[1]).getroot()
+              values=[(node.get(a) or "").strip() for node in root.iter("node") for a in ("text", "content-desc")]
+              if any(t.startswith("LAB_FAIL") for t in values): print("FAIL")
+              elif sys.argv[2] in values: print("PASS")
+          except (OSError, ET.ParseError):
+              pass
+          PY
+                )"
+                case "$result" in
+                  FAIL) echo "Offline lab fixture returned FAIL"; return 1;;
+                  PASS) printf "%s\n" "$expected"; return 0;;
+                esac
+              fi
+              sleep 2
+            done
+            echo "Timed out waiting for expected offline lab phase"
+            return 1
+          }
+          "$adb" -s "$ANDROID_SERIAL" shell am start -W -n "$component" >/dev/null
+          wait_marker "LAB_WAIT_ACK pending=1 accepted=1 attempts=1"
+          first_pid="$("$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" | tr -d "\r")"
+          [[ "$first_pid" =~ ^[0-9]+$ ]]
+          "$adb" -s "$ANDROID_SERIAL" shell am force-stop "$LAB_APP_ID"
+          if "$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" >/dev/null 2>&1; then
+            echo "Offline lab process remained running after force-stop"; exit 1
+          fi
+          "$adb" -s "$ANDROID_SERIAL" shell am start -W -n "$component" >/dev/null
+          wait_marker "LAB_PASS pending=0 recovered=1 accepted=1 attempts=2 sameClientId=1 history=1"
+          second_pid="$("$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" | tr -d "\r")"
+          [[ "$second_pid" =~ ^[0-9]+$ && "$second_pid" != "$first_pid" ]]
+          echo "OFFLINE_EMULATOR_RECOVERY_PASS"
+      - name: Remover APK descartável
+        if: always()
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP/leitor-android-lab/android/app/build/outputs/apk/release/app-release.apk"
