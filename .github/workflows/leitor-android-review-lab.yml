@@ -89,22 +89,31 @@ jobs:
             scannedAt: '2026-01-01T00:00:00Z',
           }];
           let started = false;
+          let phase = 'ENTRY';
+          function checkpoint(value: string) {
+            phase = value;
+            console.error('PDV_REVIEW_LAB:' + value);
+          }
           function ensure(value: unknown, stage: string): asserts value {
             if (!value) throw new Error(stage);
           }
           async function exercise(report: (value: string) => void) {
+            checkpoint('EXERCISE');
             const config = (require('./app.json') as { expo?: { android?: { package?: string }; extra?: { leitorLabFixture?: boolean } } }).expo;
             ensure(config?.android?.package === LAB_APP_ID && config.extra?.leitorLabFixture === true, 'BUILD_GATE');
             axios.defaults.adapter = async () => { throw new Error('NO_NETWORK'); };
+            checkpoint('CONFIG_OK');
             const { useAppStore } = require('./src/core/store') as typeof import('./src/core/store');
             const { defaultIntegrationConfig, getPendingCount, getReviewCount, initDb, listHistory, saveAdminTenantConfig } =
               require('./src/data/storage/localDb') as typeof import('./src/data/storage/localDb');
             initDb();
+            checkpoint('APP_DB_OK');
             const queueDb = openDatabaseSync('scanner_aux.db');
             const traceDb = openDatabaseSync('leitor_review_fixture_trace.db');
             traceDb.execSync('CREATE TABLE IF NOT EXISTS calls(n INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL);');
             const calls = () => traceDb.getAllSync<{ key: string }>('SELECT key FROM calls ORDER BY n');
             const first = calls()[0];
+            checkpoint(first ? 'RESTORE_BOOT' : 'FRESH_BOOT');
             const checkPreserved = (original: string) => {
               ensure(getPendingCount(TENANT) === 0 && getReviewCount(TENANT) === 1, 'COUNTS');
               const [review] = queueDb.getAllSync<{ payload: string; review_reason: string; attempts: number }>(
@@ -139,6 +148,7 @@ jobs:
               session: { storeId: 'lab-store', sessionId: 'lab-session' },
               mode: 'scanner', moduleToggles: caps, items,
             });
+            checkpoint('FIXTURE_READY');
             axios.defaults.adapter = async request => {
               ensure(request.method === 'post' && request.url === BASE + ENDPOINT &&
                 request.headers.get('Authorization') === 'Bearer ' + FAKE_BEARER, 'ADAPTER_SCOPE');
@@ -148,21 +158,25 @@ jobs:
               traceDb.runSync('INSERT INTO calls(key) VALUES (?)', [body.clientOrderId]);
               if (!first) {
                 ensure(calls().length === 1, 'DUPLICATE_PRE_RESTART');
+                checkpoint('FIXTURE_409');
                 throw new AxiosError('fixture conflict', AxiosError.ERR_BAD_REQUEST, request, undefined, {
                   data: { fixture: 'conflict' }, status: 409, statusText: 'Conflict', headers: {}, config: request,
                 });
               }
               ensure(calls().length === 2 && body.clientOrderId !== first.key, 'UNEXPECTED_RESEND');
+              checkpoint('FIXTURE_201');
               return { data: { id: 'LAB-FRESH' }, status: 201, statusText: 'Created', headers: {}, config: request };
             };
             if (!first) {
               const result = await useAppStore.getState().sendCurrentOrder();
+              checkpoint('FIRST_RETURN');
               ensure(result.ok && !result.offlineQueued && useAppStore.getState().reviewCount === 1, 'FIRST_RESULT');
               const [record] = calls();
               ensure(record && calls().length === 1, 'FIRST_CALL');
               checkPreserved(record.key);
               const summary = await useAppStore.getState().syncPending();
               ensure(summary.synced === 0 && summary.failed === 0 && calls().length === 1, 'PRE_RESTART_RETRY');
+              checkpoint('WAIT_PROVED');
               report('LAB_REVIEW_WAIT review=1 pending=0 attempts=1');
               return;
             }
@@ -173,6 +187,7 @@ jobs:
             ensure(fresh.ok && !fresh.offlineQueued && calls().length === 2 &&
               listHistory(TENANT).some(row => row.status === 'sent' && row.external_id === 'LAB-FRESH'), 'CONTINUATION');
             checkPreserved(first.key);
+            checkpoint('PASS_PROVED');
             report('LAB_REVIEW_PASS review=1 pending=0 oldResends=0 freshAccepted=1');
           }
           function Fixture() {
@@ -180,13 +195,15 @@ jobs:
             useEffect(() => {
               if (started) return;
               started = true;
+              checkpoint('RN_MOUNTED');
               void exercise(setMessage).catch(err => {
                 const stage = err instanceof Error && /^[A-Z_]{3,24}$/.test(err.message) ? err.message : 'INTERNAL';
+                console.error('PDV_REVIEW_LAB:FAIL_' + phase + '_' + stage);
                 setMessage('LAB_FAIL ' + stage);
               });
             }, []);
             return React.createElement(View, { style: { flex: 1, justifyContent: 'center', padding: 12 } },
-              React.createElement(Text, { testID: 'leitor-lab-evidence', accessibilityLabel: message }, message));
+              React.createElement(Text, { testID: 'leitor-lab-evidence', accessible: true, accessibilityLabel: message.split(' ')[0] }, message));
           }
           registerRootComponent(Fixture);
           LEITOR_LAB_TS
@@ -209,7 +226,7 @@ jobs:
           trap 'rm -rf -- "$key_dir"' EXIT
           keytool -genkeypair -keystore "$key_dir/lab.jks" -storepass android -keypass android \
             -alias leitor-lab -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Leitor Offline LAB"
-          bash ./gradlew --no-daemon :app:assembleRelease \
+          bash ./gradlew --no-daemon :app:assembleRelease -PreactNativeArchitectures=x86_64 \
             "-Pandroid.injected.signing.store.file=$key_dir/lab.jks" \
             -Pandroid.injected.signing.store.password=android \
             -Pandroid.injected.signing.key.alias=leitor-lab \
@@ -281,44 +298,86 @@ jobs:
           component="$("$adb" -s "$ANDROID_SERIAL" shell cmd package resolve-activity --brief "$LAB_APP_ID" | tail -n 1 | tr -d "\r")"
           [[ "$component" == "$LAB_APP_ID/"* ]]
           ui="$RUNNER_TEMP/leitor-ui.xml"
+          focus_is_lab() {
+            {
+              timeout 6 "$adb" -s "$ANDROID_SERIAL" shell dumpsys activity activities
+              timeout 6 "$adb" -s "$ANDROID_SERIAL" shell dumpsys window windows
+            } 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity|mCurrentFocus' | grep -F "$LAB_APP_ID/" >/dev/null
+          }
+          start_foreground() {
+            timeout 8 "$adb" -s "$ANDROID_SERIAL" shell input keyevent KEYCODE_WAKEUP >/dev/null
+            timeout 8 "$adb" -s "$ANDROID_SERIAL" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+            local result
+            result="$(timeout 40 "$adb" -s "$ANDROID_SERIAL" shell am start -W -n "$component")"
+            if ! grep -Eq '^Status: ok[[:space:]]*$' <<<"$result"; then
+              echo "ANDROID_ACTIVITY_START_NOT_OK"; return 1
+            fi
+            for _ in {1..16}; do
+              if focus_is_lab; then echo "ANDROID_LAB_IN_FOREGROUND"; return 0; fi
+              sleep 2
+            done
+            echo "ANDROID_LAB_NOT_FOREGROUND"; return 1
+          }
+          lab_markers() {
+            timeout 8 "$adb" -s "$ANDROID_SERIAL" logcat -d -v brief ReactNativeJS:V AndroidRuntime:E '*:S' 2>/dev/null |
+              python3 -c 'import re,sys; s=sys.stdin.read(); allowed={"RN_MOUNTED","EXERCISE","CONFIG_OK","APP_DB_OK","FRESH_BOOT","RESTORE_BOOT","FIXTURE_READY","FIXTURE_409","FIXTURE_201","FIRST_RETURN","WAIT_PROVED","PASS_PROVED"}; failures={"BUILD_GATE","COUNTS","PRESERVED","HISTORY","RESTART_TRACE","EMPTY","ADAPTER_SCOPE","BODY","DUPLICATE_PRE_RESTART","UNEXPECTED_RESEND","FIRST_RESULT","FIRST_CALL","PRE_RESTART_RETRY","RETRY_EXCLUDED","CONTINUATION","INTERNAL","NO_NETWORK"}; found=[]; [found.append(m) for m in re.findall(r"PDV_REVIEW_LAB:([A-Z0-9_]+)",s) if m in allowed or any(m=="FAIL_"+a+"_"+b for a in allowed for b in failures)]; print("\n".join(found)); print("NATIVE_FATAL_FOUND") if "FATAL EXCEPTION" in s else None; print("JS_EXCEPTION_FOUND") if "JavascriptException" in s or "JsException" in s else None'
+          }
           wait_marker() {
-            local expected="$1" result
-            for _ in {1..26}; do
+            local expected="$1" stage="$2" result markers
+            for _ in {1..36}; do
+              markers="$(lab_markers || true)"
+              if grep -Eq '^(FAIL_|NATIVE_FATAL_FOUND|JS_EXCEPTION_FOUND)' <<<"$markers"; then
+                printf 'LAB runtime markers:\n%s\n' "$markers"; return 1
+              fi
               rm -f -- "$ui"
               if timeout 7 "$adb" -s "$ANDROID_SERIAL" shell uiautomator dump /data/local/tmp/leitor-ui.xml >/dev/null 2>&1; then
                 "$adb" -s "$ANDROID_SERIAL" exec-out cat /data/local/tmp/leitor-ui.xml >"$ui"
-                result="$(python3 - "$ui" "$expected" <<'PY'
+                result="$(python3 - "$ui" "$expected" "$LAB_APP_ID" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
           try:
               root=ET.parse(sys.argv[1]).getroot()
-              values=[(node.get(a) or "").strip() for node in root.iter("node") for a in ("text", "content-desc")]
-              if any(t.startswith("LAB_FAIL") for t in values): print("FAIL")
-              elif sys.argv[2] in values: print("PASS")
+              values=[(node.get(a) or "").strip() for node in root.iter("node")
+                      if node.get("package")==sys.argv[3] for a in ("text","content-desc")]
+              if sys.argv[2] in values: print("PASS")
+              elif "LAB_FAIL" in values: print("FAIL")
+              elif "LAB_START" in values: print("STARTING")
           except (OSError, ET.ParseError):
               pass
           PY
                 )"
-                case "$result" in
-                  FAIL) echo "Offline lab fixture returned FAIL"; return 1;;
-                  PASS) printf "%s\n" "$expected"; return 0;;
-                esac
+                if [[ "$result" == FAIL ]]; then printf 'LAB runtime markers:\n%s\n' "$markers"; return 1; fi
+                if { [[ "$result" == PASS ]] || grep -Fxq "$stage" <<<"$markers"; } && focus_is_lab; then
+                  printf '%s\n' "$expected"
+                  return 0
+                fi
+              elif grep -Fxq "$stage" <<<"$markers" && focus_is_lab; then
+                printf '%s\n' "$expected"
+                return 0
               fi
               sleep 2
             done
-            echo "Timed out waiting for expected offline lab phase"
+            printf 'LAB timeout. Sanitized markers:\n%s\n' "$markers"
+            if focus_is_lab; then echo "ANDROID_LAB_IN_FOREGROUND"; else echo "ANDROID_LAB_NOT_FOREGROUND"; fi
+            if "$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" >/dev/null 2>&1; then
+              echo "ANDROID_LAB_PROCESS_PRESENT"
+            else
+              echo "ANDROID_LAB_PROCESS_ABSENT"
+            fi
             return 1
           }
-          "$adb" -s "$ANDROID_SERIAL" shell am start -W -n "$component" >/dev/null
-          wait_marker "LAB_REVIEW_WAIT review=1 pending=0 attempts=1"
+          "$adb" -s "$ANDROID_SERIAL" logcat -c >/dev/null
+          start_foreground
+          wait_marker LAB_REVIEW_WAIT WAIT_PROVED
           first_pid="$("$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" | tr -d "\r")"
           [[ "$first_pid" =~ ^[0-9]+$ ]]
           "$adb" -s "$ANDROID_SERIAL" shell am force-stop "$LAB_APP_ID"
           if "$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" >/dev/null 2>&1; then
             echo "Offline lab process remained running after force-stop"; exit 1
           fi
-          "$adb" -s "$ANDROID_SERIAL" shell am start -W -n "$component" >/dev/null
-          wait_marker "LAB_REVIEW_PASS review=1 pending=0 oldResends=0 freshAccepted=1"
+          "$adb" -s "$ANDROID_SERIAL" logcat -c >/dev/null
+          start_foreground
+          wait_marker LAB_REVIEW_PASS PASS_PROVED
           second_pid="$("$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" | tr -d "\r")"
           [[ "$second_pid" =~ ^[0-9]+$ && "$second_pid" != "$first_pid" ]]
           echo "ANDROID_REVIEW_PERSISTENCE_PASS"
