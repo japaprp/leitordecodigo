@@ -40,6 +40,7 @@ export default function App() {
   const tenantId = useAppStore((s) => s.tenant?.tenantId);
   const pendingCount = useAppStore((s) => s.pendingCount);
   const syncState = useAppStore((s) => s.syncState);
+  const reviewCount = useAppStore((s) => s.reviewCount);
   const lastSyncAt = useAppStore((s) => s.lastSyncAt);
   const logout = useAppStore((s) => s.logout);
   const syncPending = useAppStore((s) => s.syncPending);
@@ -67,19 +68,20 @@ export default function App() {
 
   const profileLabel = operator?.role === 'cashier' ? 'Caixa' : operator?.role === 'waiter' ? 'Garcom' : operator?.role === 'manager' ? 'Gestao' : operator?.role === 'admin' ? 'ADM' : '-';
 
-  const syncLabel = !netInfo.isConnected
+  const syncLabelSuffix = reviewCount > 0 ? ` | ${reviewCount} para revisão` : '';
+  const baseSyncLabel = !netInfo.isConnected
     ? `Offline${pendingCount > 0 ? ` | ${pendingCount} pendente(s)` : ''}`
     : syncState === 'syncing'
       ? `Sincronizando... ${pendingCount > 0 ? `(${pendingCount})` : ''}`
       : pendingCount > 0
         ? `${pendingCount} pendente(s) para sincronizar`
-        : `Sincronizado${lastSyncAt ? ` às ${new Date(lastSyncAt).toLocaleTimeString()}` : ''}`;
+        : reviewCount > 0 ? 'Sem reenvios pendentes' : `Sincronizado${lastSyncAt ? ` às ${new Date(lastSyncAt).toLocaleTimeString()}` : ''}`;
 
   const syncColor = !netInfo.isConnected
     ? '#f0b84f'
     : syncState === 'syncing'
       ? '#4aa8ff'
-      : pendingCount > 0
+      : pendingCount > 0 || reviewCount > 0
         ? '#f0b84f'
         : '#7bf0b1';
 
@@ -89,7 +91,7 @@ export default function App() {
 
       {operator ? (
         <View style={{ backgroundColor: '#0f2c55', borderBottomColor: '#2e5e98', borderBottomWidth: 1, paddingHorizontal: 12, paddingVertical: 6 }}>
-          <Text style={{ color: syncColor, fontWeight: '700', fontSize: 12 }}>{syncLabel} | Perfil: {profileLabel}</Text>
+          <Text style={{ color: syncColor, fontWeight: '700', fontSize: 12 }}>{baseSyncLabel + syncLabelSuffix} | Perfil: {profileLabel}</Text>
         </View>
       ) : null}
 

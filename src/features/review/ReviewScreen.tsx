@@ -22,6 +22,7 @@ export function ReviewScreen({ navigation }: Props) {
   const uiProfile = useAppStore((s) => s.uiProfile);
   const canUseFeature = useAppStore((s) => s.canUseFeature);
   const pendingCount = useAppStore((s) => s.pendingCount);
+  const reviewCount = useAppStore((s) => s.reviewCount);
   const [status, setStatus] = useState('');
 
   const tableCloseEnabled = canUseFeature('tableClose');
@@ -38,7 +39,7 @@ export function ReviewScreen({ navigation }: Props) {
     const text = status.toLowerCase();
     if (!text) return 'info';
     if (text.includes('pendente') || text.includes('falha')) return 'danger';
-    if (text.includes('parcial')) return 'warn';
+    if (text.includes('parcial') || text.includes('revisão')) return 'warn';
     return 'ok';
   }, [status]);
 
@@ -87,6 +88,9 @@ export function ReviewScreen({ navigation }: Props) {
       <Reveal delay={50}>
         <View style={styles.panel}>
           <Text style={styles.sectionTitle}>Resumo operacional</Text>
+          {reviewCount > 0 ? (
+            <Text style={{ color: '#ffd485' }}>{reviewCount} pedido(s) para revisão no histórico, sem reenvio automático.</Text>
+          ) : null}
           <Text style={{ color: '#aac0df' }}>Modo: {modeLabel}</Text>
           {mode === 'table' && canUseFeature('tableField') ? <Text style={{ color: '#aac0df' }}>{uiProfile.tableLabel}: {session?.tableId || '-'}</Text> : null}
           {mode === 'table' ? <Text style={{ color: '#aac0df' }}>Conta: sempre sincroniza no Caixa</Text> : null}
@@ -163,12 +167,12 @@ export function ReviewScreen({ navigation }: Props) {
             style={[styles.button, { marginBottom: 8 }]}
             onPress={async () => {
               const result = await syncPending();
-              if (result.synced === 0 && result.duplicates > 0 && result.failed === 0) {
+              if (result.synced === 0 && result.duplicates > 0 && result.failed === 0 && result.review === 0) {
                 setStatus(`${result.duplicates} acao(oes) ja estavam registradas.`);
                 return;
               }
 
-              setStatus(`${result.synced} sincronizado(s), ${result.duplicates} ja registrado(s), ${result.failed} falha(s).`);
+              setStatus(`${result.synced} sincronizado(s), ${result.duplicates} ja registrado(s), ${result.failed} falha(s) a retentar, ${result.review} para revisão.`);
             }}
           >
             <Text style={styles.buttonText}>Sincronizar pendentes</Text>

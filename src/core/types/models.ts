@@ -139,7 +139,10 @@ export interface OrderPayload {
   createdAt: string;
 }
 
+export type OrderReviewReason = 'conflict' | 'rejected_order' | 'invalid_local_payload';
+
 export interface SendResult {
+  reviewReason?: OrderReviewReason;
   success: boolean;
   externalId?: string;
   duplicate?: boolean;

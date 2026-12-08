@@ -582,7 +582,7 @@ export class MockPdvAdapter implements PdvAdapter {
       if (operationalOrder) {
         if (payload.orderType === 'stock' || payload.eventType === 'stock_count' ||
             payload.eventType === 'table_close' || payload.dispatchTarget === 'kitchen') {
-          return { success: false, message: 'Este endpoint recebe pedidos de venda e comandas pelo caixa.' };
+          return { success: false, reviewReason: 'rejected_order', message: 'Este endpoint recebe pedidos de venda e comandas pelo caixa.' };
         }
 
         const baseUrl = getActiveBaseUrl(cfg);
@@ -668,7 +668,10 @@ export class MockPdvAdapter implements PdvAdapter {
             error.message ||
             'Falha na integracao SaaS.';
 
-          return { success: false, message: String(msg) };
+          const reviewReason = !operationalOrder ? undefined :
+            status === 409 ? 'conflict' :
+              status === 400 || status === 422 ? 'rejected_order' : undefined;
+          return { success: false, reviewReason, message: String(msg) };
         }
 
         return { success: false, message: 'Falha inesperada na integracao SaaS.' };
