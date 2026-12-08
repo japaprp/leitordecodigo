@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { MockPdvAdapter } from '../integrations/adapters/mockPdvAdapter';
 import {
+  confirmQueuedOrder,
   enqueuePayload,
   getPendingCount,
   incrementAttempts,
@@ -8,7 +9,7 @@ import {
   listQueue,
   loadModuleToggles,
   loadUiProfile,
-  removeFromQueue,
+  persistOperationalOrder,
   saveHistory,
   saveModuleToggles,
   saveUiProfile,
@@ -79,6 +80,7 @@ interface AppState {
 }
 
 const activeSyncs = new Map<string, Promise<SyncSummary>>();
+const activeOperationalSends = new Set<string>();
 
 async function syncQueuedOrders(
   tenantId: string,
@@ -103,16 +105,14 @@ async function syncQueuedOrders(
 
       const alreadyDone = await adapter.findProcessedAction(tenantId, payload.clientOrderId);
       if (alreadyDone) {
-        saveHistory(tenantId, payload.orderType, payload, 'sent', alreadyDone.externalId);
-        removeFromQueue(row.id);
+        confirmQueuedOrder(tenantId, row.id, payload, alreadyDone.externalId);
         duplicates += 1;
         continue;
       }
 
       const result = await adapter.sendOrder(payload);
       if (result.success) {
-        saveHistory(tenantId, payload.orderType, payload, 'sent', result.externalId);
-        removeFromQueue(row.id);
+        confirmQueuedOrder(tenantId, row.id, payload, result.externalId);
         if (isDuplicateResult(result)) {
           duplicates += 1;
         } else {
@@ -516,6 +516,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (varejaoOrders && state.mode === 'stock') {
       return { ok: false, message: 'Registre a contagem de estoque no Hortifruit.' };
     }
+    const { tenantId } = state.tenant;
+    if (activeOperationalSends.has(tenantId) || (varejaoOrders && activeSyncs.has(tenantId))) {
+      return { ok: false, message: 'Aguarde a sincronizacao em andamento antes de enviar.' };
+    }
 
     const baseId = uid();
     const dispatchTargets: DispatchTarget[] = state.mode === 'stock' ? ['system'] : ['cashier'];
@@ -544,6 +548,49 @@ export const useAppStore = create<AppState>((set, get) => ({
       total: state.total(),
       createdAt: new Date().toISOString(),
     }));
+
+
+    if (varejaoOrders) {
+      // This route supports a server-side idempotency key. Commit the exact payload and
+      // its key before contacting it; a restart will retry that same queued snapshot.
+      const [payload] = payloads;
+      let queuedId: number | null;
+      try {
+        queuedId = persistOperationalOrder(tenantId, payload);
+      } catch {
+        return { ok: false, message: 'Nao foi possivel salvar o pedido neste aparelho. Nenhum envio foi iniciado.' };
+      }
+      if (queuedId === null) {
+        return { ok: false, message: 'Fila local cheia. Sincronize os pedidos pendentes antes de continuar.' };
+      }
+
+      activeOperationalSends.add(tenantId);
+      set({ sending: true, items: [] });
+      const pendingResult = { ok: true, offlineQueued: true, message: 'Pedido salvo. A sincronizacao com o Hortifruit esta pendente.' };
+      try {
+        const result = await adapter.sendOrder(payload);
+        if (!result.success || !result.externalId) return pendingResult;
+        confirmQueuedOrder(tenantId, queuedId, payload, result.externalId);
+        return {
+          ok: true,
+          message: isDuplicateResult(result) ? 'Pedido ja registrado anteriormente.' : 'Pedido enviado para Caixa.',
+        };
+      } catch {
+        // This includes failure to commit the local acknowledgment after the server received
+        // the order. Keep the original key and reconcile rather than starting another order.
+        return pendingResult;
+      } finally {
+        activeOperationalSends.delete(tenantId);
+        if (get().tenant?.tenantId === tenantId) {
+          try {
+            const pendingCount = getPendingCount(tenantId);
+            set({ sending: false, pendingCount, syncState: pendingCount > 0 ? 'offline' : 'idle' });
+          } catch {
+            set({ sending: false, syncState: 'error' });
+          }
+        }
+      }
+    }
 
     set({ sending: true });
     try {
@@ -608,10 +655,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       if (!sentTargets.length && !duplicateTargets.length) {
-        const message = varejaoOrders
-          ? 'Pedido salvo. O Hortifruit ainda nao confirmou o envio.'
-          : 'API offline. Pedido salvo para sincronizar.';
-        return { ok: true, offlineQueued: true, message };
+        return { ok: true, offlineQueued: true, message: 'API offline. Pedido salvo para sincronizar.' };
       }
 
       const okTargets = [...sentTargets, ...duplicateTargets];
@@ -724,6 +768,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { tenantId } = tenant;
     const active = activeSyncs.get(tenantId);
     if (active) return active;
+    if (activeOperationalSends.has(tenantId)) return { synced: 0, duplicates: 0, failed: 0 };
 
     const updateState = (patch: Partial<AppState>) => {
       if (get().tenant?.tenantId === tenantId) set(patch);
