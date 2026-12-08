@@ -179,7 +179,34 @@ export function saveHistory(tenantId: string, mode: string, payload: OrderPayloa
 }
 
 export function enqueuePayload(tenantId: string, payload: OrderPayload) {
-  db.runSync('INSERT INTO sync_queue (tenant_id, created_at, payload, attempts) VALUES (?, ?, ?, ?)', [tenantId, new Date().toISOString(), JSON.stringify(payload), 0]);
+  return db.runSync('INSERT INTO sync_queue (tenant_id, created_at, payload, attempts) VALUES (?, ?, ?, ?)', [tenantId, new Date().toISOString(), JSON.stringify(payload), 0]).lastInsertRowId;
+}
+
+// Preserve pending orders rather than evicting them. Stop accepting new operational
+// orders if this tenant's queue has filled until existing orders can be reconciled.
+const MAX_PENDING_OPERATIONAL_ORDERS_PER_TENANT = 200;
+
+export function persistOperationalOrder(tenantId: string, payload: OrderPayload): number | null {
+  let queuedId: number | null = null;
+  db.withTransactionSync(() => {
+    if (getPendingCount(tenantId) >= MAX_PENDING_OPERATIONAL_ORDERS_PER_TENANT) return;
+    queuedId = enqueuePayload(tenantId, payload);
+    saveHistory(tenantId, payload.orderType, payload, 'pending');
+  });
+  return queuedId;
+}
+
+export function confirmQueuedOrder(tenantId: string, id: number, payload: OrderPayload, externalId?: string) {
+  db.withTransactionSync(() => {
+    const deleted = db.runSync('DELETE FROM sync_queue WHERE tenant_id = ? AND id = ?', [tenantId, id]);
+    if (!deleted.changes) throw new Error('Pedido pendente nao encontrado.');
+
+    const history = db.runSync(
+      "UPDATE history SET status = 'sent', external_id = ? WHERE tenant_id = ? AND status = 'pending' AND payload = ?",
+      [externalId || null, tenantId, JSON.stringify(payload)]
+    );
+    if (!history.changes) saveHistory(tenantId, payload.orderType, payload, 'sent', externalId);
+  });
 }
 
 export function listQueue(tenantId: string) {

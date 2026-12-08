@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { MockPdvAdapter } from '../integrations/adapters/mockPdvAdapter';
 import {
+  confirmQueuedOrder,
   enqueuePayload,
   getPendingCount,
   incrementAttempts,
@@ -8,7 +9,7 @@ import {
   listQueue,
   loadModuleToggles,
   loadUiProfile,
-  removeFromQueue,
+  persistOperationalOrder,
   saveHistory,
   saveModuleToggles,
   saveUiProfile,
@@ -79,6 +80,7 @@ interface AppState {
 }
 
 const activeSyncs = new Map<string, Promise<SyncSummary>>();
+const activeOperationalSends = new Set<string>();
 
 async function syncQueuedOrders(
   tenantId: string,
@@ -103,16 +105,14 @@ async function syncQueuedOrders(
 
       const alreadyDone = await adapter.findProcessedAction(tenantId, payload.clientOrderId);
       if (alreadyDone) {
-        saveHistory(tenantId, payload.orderType, payload, 'sent', alreadyDone.externalId);
-        removeFromQueue(row.id);
+        confirmQueuedOrder(tenantId, row.id, payload, alreadyDone.externalId);
         duplicates += 1;
         continue;
       }
 
       const result = await adapter.sendOrder(payload);
       if (result.success) {
-        saveHistory(tenantId, payload.orderType, payload, 'sent', result.externalId);
-        removeFromQueue(row.id);
+        confirmQueuedOrder(tenantId, row.id, payload, result.externalId);
         if (isDuplicateResult(result)) {
           duplicates += 1;
         } else {
@@ -501,6 +501,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sendCurrentOrder: async () => {
     const state = get();
     if (!state.operator || !state.session || !state.tenant) return { ok: false, message: 'Sessao nao iniciada.' };
+    if (state.sending) return { ok: false, message: 'Ja existe um envio em andamento.' };
     if (state.tenant.licenseStatus !== 'active') return { ok: false, message: 'Licenca expirada.' };
     if (state.mode === 'scanner' && !state.canUseFeature('scanner')) return { ok: false, message: 'Scanner desativado para este cliente.' };
     if (state.mode === 'stock' && !state.canUseFeature('stockFlow')) return { ok: false, message: 'Modo de estoque desativado para este cliente.' };
@@ -510,13 +511,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (!state.items.length) return { ok: false, message: 'Sem itens para enviar.' };
 
+    const adapter = new MockPdvAdapter(state.forceOffline);
+    const varejaoOrders = adapter.usesVarejaoOperationalOrders(state.tenant.tenantId);
+    if (varejaoOrders && state.mode === 'stock') {
+      return { ok: false, message: 'Registre a contagem de estoque no Hortifruit.' };
+    }
+    const { tenantId } = state.tenant;
+    if (activeOperationalSends.has(tenantId) || (varejaoOrders && activeSyncs.has(tenantId))) {
+      return { ok: false, message: 'Aguarde a sincronizacao em andamento antes de enviar.' };
+    }
+
     const baseId = uid();
-    const dispatchTargets: DispatchTarget[] =
-      state.mode === 'table'
-        ? ['cashier', ...(state.canUseFeature('kitchenRouting') && state.session.enableKitchenProduction ? (['kitchen'] as DispatchTarget[]) : [])]
-        : state.mode === 'stock'
-          ? ['system']
-          : ['cashier'];
+    const dispatchTargets: DispatchTarget[] = state.mode === 'stock' ? ['system'] : ['cashier'];
+    if (!varejaoOrders && state.mode === 'table' && state.canUseFeature('kitchenRouting') && state.session.enableKitchenProduction) {
+      dispatchTargets.push('kitchen');
+    }
 
     const payloads: OrderPayload[] = dispatchTargets.map((target, index) => ({
       tenantId: state.tenant!.tenantId,
@@ -540,9 +549,51 @@ export const useAppStore = create<AppState>((set, get) => ({
       createdAt: new Date().toISOString(),
     }));
 
+
+    if (varejaoOrders) {
+      // This route supports a server-side idempotency key. Commit the exact payload and
+      // its key before contacting it; a restart will retry that same queued snapshot.
+      const [payload] = payloads;
+      let queuedId: number | null;
+      try {
+        queuedId = persistOperationalOrder(tenantId, payload);
+      } catch {
+        return { ok: false, message: 'Nao foi possivel salvar o pedido neste aparelho. Nenhum envio foi iniciado.' };
+      }
+      if (queuedId === null) {
+        return { ok: false, message: 'Fila local cheia. Sincronize os pedidos pendentes antes de continuar.' };
+      }
+
+      activeOperationalSends.add(tenantId);
+      set({ sending: true, items: [] });
+      const pendingResult = { ok: true, offlineQueued: true, message: 'Pedido salvo. A sincronizacao com o Hortifruit esta pendente.' };
+      try {
+        const result = await adapter.sendOrder(payload);
+        if (!result.success || !result.externalId) return pendingResult;
+        confirmQueuedOrder(tenantId, queuedId, payload, result.externalId);
+        return {
+          ok: true,
+          message: isDuplicateResult(result) ? 'Pedido ja registrado anteriormente.' : 'Pedido enviado para Caixa.',
+        };
+      } catch {
+        // This includes failure to commit the local acknowledgment after the server received
+        // the order. Keep the original key and reconcile rather than starting another order.
+        return pendingResult;
+      } finally {
+        activeOperationalSends.delete(tenantId);
+        if (get().tenant?.tenantId === tenantId) {
+          try {
+            const pendingCount = getPendingCount(tenantId);
+            set({ sending: false, pendingCount, syncState: pendingCount > 0 ? 'offline' : 'idle' });
+          } catch {
+            set({ sending: false, syncState: 'error' });
+          }
+        }
+      }
+    }
+
     set({ sending: true });
     try {
-      const adapter = new MockPdvAdapter(state.forceOffline);
       const results: Array<{ payload: OrderPayload; success: boolean; externalId?: string; duplicate?: boolean }> = [];
 
       for (const payload of payloads) {
@@ -629,6 +680,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   closeTable: async ({ subtotal, discount, serviceFee, method }) => {
     const state = get();
     if (!state.operator || !state.session || !state.tenant) return { ok: false, message: 'Sessao nao iniciada.' };
+    if (new MockPdvAdapter(state.forceOffline).usesVarejaoOperationalOrders(state.tenant.tenantId)) {
+      return { ok: false, message: 'Feche e receba a comanda no caixa do Hortifruit.' };
+    }
     if (!state.canUseFeature('tableClose')) return { ok: false, message: 'Fechamento de mesa desativado para este cliente.' };
 
     const tableRef = state.canUseFeature('tableField') ? state.session.tableId : 'geral';
@@ -714,6 +768,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { tenantId } = tenant;
     const active = activeSyncs.get(tenantId);
     if (active) return active;
+    if (activeOperationalSends.has(tenantId)) return { synced: 0, duplicates: 0, failed: 0 };
 
     const updateState = (patch: Partial<AppState>) => {
       if (get().tenant?.tenantId === tenantId) set(patch);
