@@ -1,0 +1,115 @@
+name: Leitor Android LAB offline
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/leitor-android-lab.yml'
+      - 'app.json'
+      - 'package*.json'
+      - 'src/**'
+      - 'assets/**'
+      - 'App.tsx'
+      - 'index.ts'
+
+permissions:
+  contents: read
+
+jobs:
+  apk-lab:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: 'true'
+      EXPO_NO_TELEMETRY: '1'
+      EXPO_NO_DOTENV: '1'
+      EXPO_NO_CLIENT_ENV_VARS: '1'
+      LAB_APP_ID: dev.amorim.leitorlab
+    steps:
+      - name: Checkout do SHA do PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Montar cópia local e isolada
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab_dir="$RUNNER_TEMP/leitor-android-lab"
+          mkdir -p "$lab_dir"
+          git archive HEAD | tar -x -C "$lab_dir"
+          cd "$lab_dir"
+          test ! -e android
+          test ! -e app.config.js
+          test ! -e app.config.ts
+          test ! -e eas.json
+          export LAB_APP_ID
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path('app.json')
+          cfg = json.loads(p.read_text())
+          expo = cfg['expo']
+          expo['name'] = 'Leitor PDV LAB OFFLINE'
+          expo['android']['package'] = os.environ['LAB_APP_ID']
+          expo['android']['allowBackup'] = False
+          expo['android']['blockedPermissions'] = sorted(set(expo['android'].get('blockedPermissions', [])) | {'android.permission.INTERNET'})
+          expo.setdefault('updates', {})['enabled'] = False
+          p.write_text(json.dumps(cfg, indent=2) + '\n')
+          source = pathlib.Path('src/data/storage/localDb.ts')
+          ts = source.read_text()
+          start = ts.index('export function defaultIntegrationConfig()')
+          end = ts.index('\nfunction mergeIntegration', start)
+          cfg = ts[start:end]
+          for expected in ("enabled: false", "productionBaseUrl: ''", "sandboxBaseUrl: ''", "baseUrl: ''", "authType: 'none'", "bearerToken: ''", "apiKey: ''"):
+              assert expected in cfg, expected
+          assert cfg.count("environment: 'production'") == 1
+          source.write_text(ts[:start] + cfg.replace("environment: 'production'", "environment: 'sandbox'") + ts[end:])
+          PY
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/expo prebuild --platform android --no-install
+      - name: Compilar APK fechado no runner, sem publicar
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          test -x "$JAVA_HOME/bin/javac"
+          an_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK ausente}}"
+          tool_dir="$an_sdk/build-tools/36.0.0"
+          test -f "$an_sdk/platforms/android-36/android.jar"
+          test -x "$tool_dir/aapt"
+          test -x "$tool_dir/apksigner"
+          cd "$RUNNER_TEMP/leitor-android-lab/android"
+          key_dir="$(mktemp -d "$RUNNER_TEMP/leitor-key.XXXXXX")"
+          trap 'rm -rf -- "$key_dir"' EXIT
+          keytool -genkeypair -keystore "$key_dir/lab.jks" -storepass android -keypass android \
+            -alias leitor-lab -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Leitor Offline LAB"
+          bash ./gradlew --no-daemon :app:assembleRelease \
+            "-Pandroid.injected.signing.store.file=$key_dir/lab.jks" \
+            -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=leitor-lab \
+            -Pandroid.injected.signing.key.password=android
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -f "$apk"
+          badging="$("$tool_dir/aapt" dump badging "$apk")"
+          case "$badging" in
+            *"package: name='$LAB_APP_ID'"*) ;;
+            *) echo "Identificador esperado do APK LAB ausente"; exit 1 ;;
+          esac
+          permissions="$("$tool_dir/aapt" dump permissions "$apk")"
+          if grep -Fq 'android.permission.INTERNET' <<<"$permissions"; then
+            echo 'APK de laboratório não pode ter permissão INTERNET'; exit 1
+          fi
+          manifest="$("$tool_dir/aapt" dump xmltree "$apk" AndroidManifest.xml)"
+          grep -qE 'android:allowBackup.*=\(type 0x12\)0x0' <<<"$manifest"
+          "$tool_dir/apksigner" verify "$apk"
+          bundle_files="$(unzip -Z1 "$apk")"
+          grep -qx 'assets/index.android.bundle' <<<"$bundle_files"
+          sha256sum "$apk"
+          rm -f -- "$apk"
