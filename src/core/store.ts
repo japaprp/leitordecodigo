@@ -3,6 +3,8 @@ import { MockPdvAdapter } from '../integrations/adapters/mockPdvAdapter';
 import {
   confirmQueuedOrder,
   enqueuePayload,
+  flagForReview,
+  getReviewCount,
   getPendingCount,
   incrementAttempts,
   listHistory,
@@ -32,6 +34,7 @@ interface SyncSummary {
   synced: number;
   duplicates: number;
   failed: number;
+  review: number;
 }
 
 interface AppState {
@@ -45,6 +48,7 @@ interface AppState {
   sending: boolean;
   forceOffline: boolean;
   pendingCount: number;
+  reviewCount: number;
   syncState: 'idle' | 'syncing' | 'offline' | 'error';
   lastSyncAt: string | null;
   setForceOffline: (value: boolean) => void;
@@ -89,8 +93,8 @@ async function syncQueuedOrders(
 ): Promise<SyncSummary> {
   const queue = listQueue(tenantId);
   if (!queue.length) {
-    updateState({ pendingCount: 0, syncState: 'idle' });
-    return { synced: 0, duplicates: 0, failed: 0 };
+    updateState({ pendingCount: 0, reviewCount: getReviewCount(tenantId), syncState: 'idle' });
+    return { synced: 0, duplicates: 0, failed: 0, review: 0 };
   }
 
   updateState({ syncState: 'syncing' });
@@ -98,10 +102,23 @@ async function syncQueuedOrders(
   let synced = 0;
   let duplicates = 0;
   let failed = 0;
+  let review = 0;
 
   for (const row of queue) {
     try {
-      const payload: OrderPayload = JSON.parse(row.payload);
+      let payload: OrderPayload | undefined;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch {
+        // Preserve a malformed legacy row for reconciliation, never re-dispatch it.
+      }
+      if (!payload || payload.tenantId !== tenantId ||
+          typeof payload.clientOrderId !== 'string' || !payload.clientOrderId.trim() ||
+          !Array.isArray(payload.items) || !payload.items.length) {
+        flagForReview(tenantId, row.id, row.payload, 'invalid_local_payload');
+        review += 1;
+        continue;
+      }
 
       const alreadyDone = await adapter.findProcessedAction(tenantId, payload.clientOrderId);
       if (alreadyDone) {
@@ -118,12 +135,15 @@ async function syncQueuedOrders(
         } else {
           synced += 1;
         }
+      } else if (result.reviewReason) {
+        flagForReview(tenantId, row.id, row.payload, result.reviewReason);
+        review += 1;
       } else {
-        incrementAttempts(row.id);
+        incrementAttempts(tenantId, row.id);
         failed += 1;
       }
     } catch {
-      incrementAttempts(row.id);
+      incrementAttempts(tenantId, row.id);
       failed += 1;
     }
   }
@@ -131,11 +151,12 @@ async function syncQueuedOrders(
   const pending = getPendingCount(tenantId);
   updateState({
     pendingCount: pending,
+    reviewCount: getReviewCount(tenantId),
     syncState: pending > 0 ? 'offline' : 'idle',
     lastSyncAt: new Date().toISOString(),
   });
 
-  return { synced, duplicates, failed };
+  return { synced, duplicates, failed, review };
 }
 
 function uid() {
@@ -310,6 +331,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sending: false,
   forceOffline: false,
   pendingCount: 0,
+  reviewCount: 0,
   syncState: 'idle',
   lastSyncAt: null,
 
@@ -325,6 +347,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       sending: false,
       forceOffline: false,
       pendingCount: 0,
+      reviewCount: 0,
       syncState: 'idle',
       lastSyncAt: null,
     }),
@@ -399,6 +422,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       items: [],
       session: null,
       pendingCount: pending,
+      reviewCount: getReviewCount(auth.tenant.tenantId),
       syncState: pending > 0 ? 'offline' : 'idle',
       lastSyncAt: null,
     });
@@ -407,12 +431,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   refreshPendingCount: () => {
     const tenantId = get().tenant?.tenantId;
     if (!tenantId) {
-      set({ pendingCount: 0 });
+      set({ pendingCount: 0, reviewCount: 0 });
       return;
     }
 
     const pending = getPendingCount(tenantId);
-    set({ pendingCount: pending, syncState: pending > 0 ? 'offline' : get().syncState === 'error' ? 'error' : 'idle' });
+    set({ pendingCount: pending, reviewCount: getReviewCount(tenantId), syncState: pending > 0 ? 'offline' : get().syncState === 'error' ? 'error' : 'idle' });
   },
 
   setSession: (session) => set({ session }),
@@ -569,6 +593,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       const pendingResult = { ok: true, offlineQueued: true, message: 'Pedido salvo. A sincronizacao com o Hortifruit esta pendente.' };
       try {
         const result = await adapter.sendOrder(payload);
+        if (result.reviewReason) {
+          flagForReview(tenantId, queuedId, JSON.stringify(payload), result.reviewReason);
+          return { ok: true, message: 'Pedido salvo para revisão. Confira o histórico; não recrie o pedido.' };
+        }
         if (!result.success || !result.externalId) return pendingResult;
         confirmQueuedOrder(tenantId, queuedId, payload, result.externalId);
         return {
@@ -584,7 +612,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (get().tenant?.tenantId === tenantId) {
           try {
             const pendingCount = getPendingCount(tenantId);
-            set({ sending: false, pendingCount, syncState: pendingCount > 0 ? 'offline' : 'idle' });
+            set({ sending: false, pendingCount, reviewCount: getReviewCount(tenantId), syncState: pendingCount > 0 ? 'offline' : 'idle' });
           } catch {
             set({ sending: false, syncState: 'error' });
           }
@@ -763,12 +791,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   syncPending: async () => {
     const { tenant, forceOffline } = get();
-    if (!tenant) return { synced: 0, duplicates: 0, failed: 0 };
+    if (!tenant) return { synced: 0, duplicates: 0, failed: 0, review: 0 };
 
     const { tenantId } = tenant;
     const active = activeSyncs.get(tenantId);
     if (active) return active;
-    if (activeOperationalSends.has(tenantId)) return { synced: 0, duplicates: 0, failed: 0 };
+    if (activeOperationalSends.has(tenantId)) return { synced: 0, duplicates: 0, failed: 0, review: 0 };
 
     const updateState = (patch: Partial<AppState>) => {
       if (get().tenant?.tenantId === tenantId) set(patch);

@@ -4,6 +4,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import { styles } from '../../core/theme';
 import { listHistory } from '../../data/storage/localDb';
 import { useAppStore } from '../../core/store';
+import type { OrderReviewReason } from '../../core/types/models';
 
 type HistoryRow = {
   id: number;
@@ -11,7 +12,14 @@ type HistoryRow = {
   mode: string;
   status: string;
   external_id: string | null;
+  review_reason: OrderReviewReason | null;
   payload: string;
+};
+
+const reasons: Record<OrderReviewReason, string> = {
+  conflict: 'Conflito com um pedido já conhecido pelo destino. Confira antes de agir.',
+  rejected_order: 'O destino rejeitou os dados do pedido.',
+  invalid_local_payload: 'O registro salvo está incompleto ou pertence a outro contexto.',
 };
 
 function routeLabel(target?: string) {
@@ -144,16 +152,23 @@ export function HistoryScreen() {
         data={history}
         keyExtractor={(item) => String(item.id)}
         renderItem={({ item }) => {
-          const payload = JSON.parse(item.payload);
+          let payload: any;
+          try {
+            payload = JSON.parse(item.payload);
+          } catch {
+            payload = null;
+          }
+          const statusLabel = item.status === 'review' ? 'Para revisão (não reenviado)' : item.status;
           return (
             <View style={styles.panel}>
               <Text style={{ color: '#fff', fontWeight: '700' }}>
-                {item.mode === 'table' ? uiProfile.tableModeLabel : item.mode === 'stock' ? uiProfile.stockModeLabel : uiProfile.scannerModeLabel} | {item.status}
+                {item.mode === 'table' ? uiProfile.tableModeLabel : item.mode === 'stock' ? uiProfile.stockModeLabel : uiProfile.scannerModeLabel} | {statusLabel}
               </Text>
               <Text style={{ color: '#aac0df' }}>{new Date(item.created_at).toLocaleString()}</Text>
-              {payload.tableId ? <Text style={{ color: '#aac0df' }}>{uiProfile.tableLabel}: {payload.tableId}</Text> : null}
-              <Text style={{ color: '#aac0df' }}>Rota: {routeLabel(payload.dispatchTarget)}{payload.eventType === 'table_close' ? ' | Fechamento de mesa' : ''}</Text>
-              <Text style={{ color: '#d9e8ff' }}>Itens: {payload.items.length} | Total: R$ {Number(payload.total).toFixed(2)}</Text>
+              {payload?.tableId ? <Text style={{ color: '#aac0df' }}>{uiProfile.tableLabel}: {payload.tableId}</Text> : null}
+              <Text style={{ color: '#aac0df' }}>Rota: {routeLabel(payload?.dispatchTarget)}{payload?.eventType === 'table_close' ? ' | Fechamento de mesa' : ''}</Text>
+              <Text style={{ color: '#d9e8ff' }}>Itens: {Array.isArray(payload?.items) ? payload.items.length : '—'} | Total: {Number.isFinite(payload?.total) ? `R$ ${Number(payload.total).toFixed(2)}` : '—'}</Text>
+              {item.review_reason && <Text style={{ color: '#ffd485' }}>{reasons[item.review_reason]}</Text>}
               {!!item.external_id && <Text style={{ color: '#86efac' }}>ID externo: {item.external_id}</Text>}
             </View>
           );

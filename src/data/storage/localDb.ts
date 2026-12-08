@@ -1,4 +1,5 @@
 import * as SQLite from 'expo-sqlite';
+import type { OrderReviewReason } from '../../core/types/models';
 import { AdminTenantConfig, IntegrationConfig, ModuleToggles, OrderPayload, UiProfile } from '../../core/types/models';
 
 const db = SQLite.openDatabaseSync('scanner_aux.db');
@@ -123,7 +124,8 @@ export function initDb() {
       mode TEXT NOT NULL,
       payload TEXT NOT NULL,
       status TEXT NOT NULL,
-      external_id TEXT
+      external_id TEXT,
+      review_reason TEXT
     );
 
     CREATE TABLE IF NOT EXISTS sync_queue (
@@ -132,6 +134,15 @@ export function initDb() {
       created_at TEXT NOT NULL,
       payload TEXT NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_queue_review (
+      id INTEGER PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      attempts INTEGER NOT NULL,
+      review_reason TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS ui_profiles (
@@ -164,7 +175,10 @@ export function initDb() {
     );
   `);
 
-  ensureColumns('history', [{ name: 'tenant_id', definition: 'TEXT' }]);
+  ensureColumns('history', [
+    { name: 'tenant_id', definition: 'TEXT' },
+    { name: 'review_reason', definition: 'TEXT' },
+  ]);
   ensureColumns('sync_queue', [{ name: 'tenant_id', definition: 'TEXT' }]);
   ensureColumns('admin_tenants', [{ name: 'integration_config', definition: "TEXT NOT NULL DEFAULT '{}'" }]);
 
@@ -209,6 +223,38 @@ export function confirmQueuedOrder(tenantId: string, id: number, payload: OrderP
   });
 }
 
+export function flagForReview(tenantId: string, id: number, payload: string, reason: OrderReviewReason) {
+  db.withTransactionSync(() => {
+    // Separate table: an older app that only understands sync_queue must not
+    // automatically resend a request that already needs human review.
+    const copied = db.runSync(
+      `INSERT INTO sync_queue_review (id, tenant_id, created_at, payload, attempts, review_reason)
+       SELECT id, tenant_id, created_at, payload, attempts + 1, ?
+       FROM sync_queue WHERE tenant_id = ? AND id = ? AND payload = ?`,
+      [reason, tenantId, id, payload]
+    );
+    if (!copied.changes) throw new Error('Pedido pendente nao encontrado.');
+    db.runSync('DELETE FROM sync_queue WHERE tenant_id = ? AND id = ?', [tenantId, id]);
+    const history = db.runSync(
+      "UPDATE history SET status = 'review', review_reason = ? WHERE tenant_id = ? AND status = 'pending' AND payload = ?",
+      [reason, tenantId, payload]
+    );
+    if (!history.changes) {
+      db.runSync(
+        `INSERT INTO history (tenant_id, created_at, mode, payload, status, review_reason)
+         SELECT tenant_id, created_at, 'scanner', payload, 'review', review_reason
+         FROM sync_queue_review WHERE tenant_id = ? AND id = ?`,
+        [tenantId, id]
+      );
+    }
+  });
+}
+
+export function getReviewCount(tenantId: string) {
+  const row = db.getFirstSync<{ total: number }>('SELECT COUNT(*) as total FROM sync_queue_review WHERE tenant_id = ?', [tenantId]);
+  return row?.total || 0;
+}
+
 export function listQueue(tenantId: string) {
   return db.getAllSync<{ id: number; payload: string; attempts: number }>(
     'SELECT id, payload, attempts FROM sync_queue WHERE tenant_id = ? ORDER BY id ASC',
@@ -225,13 +271,13 @@ export function removeFromQueue(id: number) {
   db.runSync('DELETE FROM sync_queue WHERE id = ?', [id]);
 }
 
-export function incrementAttempts(id: number) {
-  db.runSync('UPDATE sync_queue SET attempts = attempts + 1 WHERE id = ?', [id]);
+export function incrementAttempts(tenantId: string, id: number) {
+  db.runSync('UPDATE sync_queue SET attempts = attempts + 1 WHERE tenant_id = ? AND id = ?', [tenantId, id]);
 }
 
 export function listHistory(tenantId: string) {
-  return db.getAllSync<{ id: number; created_at: string; mode: string; status: string; external_id: string | null; payload: string }>(
-    'SELECT id, created_at, mode, status, external_id, payload FROM history WHERE tenant_id = ? ORDER BY id DESC LIMIT 200',
+  return db.getAllSync<{ id: number; created_at: string; mode: string; status: string; external_id: string | null; payload: string; review_reason: OrderReviewReason | null }>(
+    'SELECT id, created_at, mode, status, external_id, payload, review_reason FROM history WHERE tenant_id = ? ORDER BY id DESC LIMIT 200',
     [tenantId]
   );
 }
