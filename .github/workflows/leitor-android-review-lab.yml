@@ -1,0 +1,328 @@
+name: Leitor Android LAB revisão 409
+
+on:
+  push:
+    branches: [lab/pdv-revisao-android-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  apk-lab:
+    if: github.repository == 'japaprp/leitordecodigo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CI: 'true'
+      EXPO_NO_TELEMETRY: '1'
+      EXPO_NO_DOTENV: '1'
+      EXPO_NO_CLIENT_ENV_VARS: '1'
+      LAB_APP_ID: dev.amorim.leitorreviewlab
+    steps:
+      - name: Checkout do SHA da branch LAB
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Montar cópia local e isolada
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab_dir="$RUNNER_TEMP/leitor-android-review-lab"
+          mkdir -p "$lab_dir"
+          git archive HEAD | tar -x -C "$lab_dir"
+          cd "$lab_dir"
+          test ! -e android
+          test ! -e app.config.js
+          test ! -e app.config.ts
+          test ! -e eas.json
+          export LAB_APP_ID
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path('app.json')
+          cfg = json.loads(p.read_text())
+          expo = cfg['expo']
+          expo['name'] = 'Leitor PDV LAB REVISAO'
+          expo['android']['package'] = os.environ['LAB_APP_ID']
+          expo['android']['allowBackup'] = False
+          expo['android']['blockedPermissions'] = sorted(set(expo['android'].get('blockedPermissions', [])) | {'android.permission.INTERNET'})
+          expo.setdefault('updates', {})['enabled'] = False
+          expo.setdefault('extra', {})['leitorLabFixture'] = True
+          p.write_text(json.dumps(cfg, indent=2) + '\n')
+          source = pathlib.Path('src/data/storage/localDb.ts')
+          ts = source.read_text()
+          start = ts.index('export function defaultIntegrationConfig()')
+          end = ts.index('\nfunction mergeIntegration', start)
+          cfg = ts[start:end]
+          for expected in ("enabled: false", "productionBaseUrl: ''", "sandboxBaseUrl: ''", "baseUrl: ''", "authType: 'none'", "bearerToken: ''", "apiKey: ''"):
+              assert expected in cfg, expected
+          assert cfg.count("environment: 'production'") == 1
+          source.write_text(ts[:start] + cfg.replace("environment: 'production'", "environment: 'sandbox'") + ts[end:])
+          PY
+          cat > index.ts <<'LEITOR_LAB_TS'
+          import axios, { AxiosError } from 'axios';
+          import { registerRootComponent } from 'expo';
+          import { openDatabaseSync } from 'expo-sqlite';
+          import React, { useEffect, useState } from 'react';
+          import { Text, View } from 'react-native';
+          import type { ModuleToggles, OrderPayload } from './src/core/types/models';
+          declare function require(path: string): unknown;
+          const LAB_APP_ID = 'dev.amorim.leitorreviewlab';
+          const TENANT = 'leitor_review_fixture';
+          const BASE = 'https://leitor-review.invalid';
+          const ENDPOINT = '/operacao/pedidos/sincronizar';
+          const FAKE_BEARER = 'explicitly-fake-lab-fixture';
+          const ITEM = { produtoId: 'review-fixture-sku', quantidade: 0.75 };
+          const caps: ModuleToggles = {
+            scanner: true, stockFlow: false, serviceFlow: false, tableField: false,
+            kitchenRouting: false, tableClose: false, favorites: false, topSelling: false,
+            history: true, manualCode: false,
+          };
+          const items = [{
+            barcode: 'LAB-CODE', sku: ITEM.produtoId, productId: ITEM.produtoId, name: 'LAB item',
+            unitPrice: 8, stock: 10, quantity: ITEM.quantidade, subtotal: 6,
+            scannedAt: '2026-01-01T00:00:00Z',
+          }];
+          let started = false;
+          function ensure(value: unknown, stage: string): asserts value {
+            if (!value) throw new Error(stage);
+          }
+          async function exercise(report: (value: string) => void) {
+            const config = (require('./app.json') as { expo?: { android?: { package?: string }; extra?: { leitorLabFixture?: boolean } } }).expo;
+            ensure(config?.android?.package === LAB_APP_ID && config.extra?.leitorLabFixture === true, 'BUILD_GATE');
+            axios.defaults.adapter = async () => { throw new Error('NO_NETWORK'); };
+            const { useAppStore } = require('./src/core/store') as typeof import('./src/core/store');
+            const { defaultIntegrationConfig, getPendingCount, getReviewCount, initDb, listHistory, saveAdminTenantConfig } =
+              require('./src/data/storage/localDb') as typeof import('./src/data/storage/localDb');
+            initDb();
+            const queueDb = openDatabaseSync('scanner_aux.db');
+            const traceDb = openDatabaseSync('leitor_review_fixture_trace.db');
+            traceDb.execSync('CREATE TABLE IF NOT EXISTS calls(n INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL);');
+            const calls = () => traceDb.getAllSync<{ key: string }>('SELECT key FROM calls ORDER BY n');
+            const first = calls()[0];
+            const checkPreserved = (original: string) => {
+              ensure(getPendingCount(TENANT) === 0 && getReviewCount(TENANT) === 1, 'COUNTS');
+              const [review] = queueDb.getAllSync<{ payload: string; review_reason: string; attempts: number }>(
+                'SELECT payload, review_reason, attempts FROM sync_queue_review WHERE tenant_id = ?', [TENANT]);
+              ensure(review?.review_reason === 'conflict' && review.attempts === 1 && !review.payload.includes(FAKE_BEARER)
+                && (JSON.parse(review.payload) as OrderPayload).clientOrderId === original, 'PRESERVED');
+              const flagged = listHistory(TENANT).filter(row => row.status === 'review');
+              ensure(flagged.length === 1 && flagged[0].review_reason === 'conflict' && !flagged[0].external_id && flagged[0].payload === review.payload, 'HISTORY');
+            };
+            if (first) {
+              ensure(calls().length === 1, 'RESTART_TRACE');
+              checkPreserved(first.key);
+            } else {
+              ensure(getPendingCount(TENANT) === 0 && getReviewCount(TENANT) === 0 && listHistory(TENANT).length === 0, 'EMPTY');
+            }
+            const integration = defaultIntegrationConfig();
+            saveAdminTenantConfig({
+              tenantId: TENANT, tenantName: 'LAB fixture only', licenseKey: 'LAB-FAKE-LICENSE',
+              expiresAt: '2099-01-01T00:00:00.000Z', moduleCaps: caps, integrationConfig: {
+                ...integration, enabled: true, environment: 'sandbox', productionBaseUrl: '', sandboxBaseUrl: BASE,
+                baseUrl: '', authType: 'bearer', bearerToken: FAKE_BEARER, apiKey: '',
+                endpoints: { ...integration.endpoints, sendOrder: ENDPOINT },
+              },
+            });
+            useAppStore.setState({
+              operator: { id: 'lab-operator', name: 'LAB', role: 'cashier', token: 'LAB-LOCAL', tenantId: TENANT },
+              tenant: {
+                tenantId: TENANT, tenantName: 'LAB fixture only', licenseKey: 'LAB-FAKE-LICENSE', licenseStatus: 'active',
+                expiresAt: '2099-01-01T00:00:00.000Z', moduleCaps: caps,
+                features: { scannerMode: true, waiterMode: false, historyMode: true, manualCode: false },
+              },
+              session: { storeId: 'lab-store', sessionId: 'lab-session' },
+              mode: 'scanner', moduleToggles: caps, items,
+            });
+            axios.defaults.adapter = async request => {
+              ensure(request.method === 'post' && request.url === BASE + ENDPOINT &&
+                request.headers.get('Authorization') === 'Bearer ' + FAKE_BEARER, 'ADAPTER_SCOPE');
+              const body = JSON.parse(request.data) as { clientOrderId: string; items: unknown };
+              ensure(typeof body.clientOrderId === 'string' && body.clientOrderId.length > 8 &&
+                JSON.stringify(body.items) === JSON.stringify([ITEM]), 'BODY');
+              traceDb.runSync('INSERT INTO calls(key) VALUES (?)', [body.clientOrderId]);
+              if (!first) {
+                ensure(calls().length === 1, 'DUPLICATE_PRE_RESTART');
+                throw new AxiosError('fixture conflict', AxiosError.ERR_BAD_REQUEST, request, undefined, {
+                  data: { fixture: 'conflict' }, status: 409, statusText: 'Conflict', headers: {}, config: request,
+                });
+              }
+              ensure(calls().length === 2 && body.clientOrderId !== first.key, 'UNEXPECTED_RESEND');
+              return { data: { id: 'LAB-FRESH' }, status: 201, statusText: 'Created', headers: {}, config: request };
+            };
+            if (!first) {
+              const result = await useAppStore.getState().sendCurrentOrder();
+              ensure(result.ok && !result.offlineQueued && useAppStore.getState().reviewCount === 1, 'FIRST_RESULT');
+              const [record] = calls();
+              ensure(record && calls().length === 1, 'FIRST_CALL');
+              checkPreserved(record.key);
+              const summary = await useAppStore.getState().syncPending();
+              ensure(summary.synced === 0 && summary.failed === 0 && calls().length === 1, 'PRE_RESTART_RETRY');
+              report('LAB_REVIEW_WAIT review=1 pending=0 attempts=1');
+              return;
+            }
+            const summary = await useAppStore.getState().syncPending();
+            ensure(summary.synced === 0 && summary.review === 0 && summary.failed === 0 && calls().length === 1 &&
+              useAppStore.getState().reviewCount === 1, 'RETRY_EXCLUDED');
+            const fresh = await useAppStore.getState().sendCurrentOrder();
+            ensure(fresh.ok && !fresh.offlineQueued && calls().length === 2 &&
+              listHistory(TENANT).some(row => row.status === 'sent' && row.external_id === 'LAB-FRESH'), 'CONTINUATION');
+            checkPreserved(first.key);
+            report('LAB_REVIEW_PASS review=1 pending=0 oldResends=0 freshAccepted=1');
+          }
+          function Fixture() {
+            const [message, setMessage] = useState('LAB_START');
+            useEffect(() => {
+              if (started) return;
+              started = true;
+              void exercise(setMessage).catch(err => {
+                const stage = err instanceof Error && /^[A-Z_]{3,24}$/.test(err.message) ? err.message : 'INTERNAL';
+                setMessage('LAB_FAIL ' + stage);
+              });
+            }, []);
+            return React.createElement(View, { style: { flex: 1, justifyContent: 'center', padding: 12 } },
+              React.createElement(Text, { testID: 'leitor-lab-evidence', accessibilityLabel: message }, message));
+          }
+          registerRootComponent(Fixture);
+          LEITOR_LAB_TS
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/expo prebuild --platform android --no-install
+      - name: Compilar APK fechado no runner, sem publicar
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          test -x "$JAVA_HOME/bin/javac"
+          an_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK ausente}}"
+          tool_dir="$an_sdk/build-tools/36.0.0"
+          test -f "$an_sdk/platforms/android-36/android.jar"
+          test -x "$tool_dir/aapt"
+          test -x "$tool_dir/apksigner"
+          cd "$RUNNER_TEMP/leitor-android-review-lab/android"
+          key_dir="$(mktemp -d "$RUNNER_TEMP/leitor-key.XXXXXX")"
+          trap 'rm -rf -- "$key_dir"' EXIT
+          keytool -genkeypair -keystore "$key_dir/lab.jks" -storepass android -keypass android \
+            -alias leitor-lab -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Leitor Offline LAB"
+          bash ./gradlew --no-daemon :app:assembleRelease \
+            "-Pandroid.injected.signing.store.file=$key_dir/lab.jks" \
+            -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=leitor-lab \
+            -Pandroid.injected.signing.key.password=android
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -f "$apk"
+          badging="$("$tool_dir/aapt" dump badging "$apk")"
+          case "$badging" in
+            *"package: name='$LAB_APP_ID'"*) ;;
+            *) echo "Identificador esperado do APK LAB ausente"; exit 1 ;;
+          esac
+          permissions="$("$tool_dir/aapt" dump permissions "$apk")"
+          if grep -Fq 'android.permission.INTERNET' <<<"$permissions"; then
+            echo 'APK de laboratório não pode ter permissão INTERNET'; exit 1
+          fi
+          manifest="$("$tool_dir/aapt" dump xmltree "$apk" AndroidManifest.xml)"
+          grep -qE 'android:allowBackup.*=\(type 0x12\)0x0' <<<"$manifest"
+          "$tool_dir/apksigner" verify "$apk"
+          bundle_files="$(unzip -Z1 "$apk")"
+          grep -qx 'assets/index.android.bundle' <<<"$bundle_files"
+          sha256sum "$apk"
+
+      - name: Testar recuperação nativa no emulador isolado
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK missing}}"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/leitor-offline-avd"
+          export ANDROID_SERIAL=emulator-5556
+          avd_id="leitor_lab_ci"
+          image="system-images;android-35;google_apis;x86_64"
+          bin="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin"
+          if [[ ! -x "$bin/sdkmanager" ]]; then
+            candidate="$(find "$ANDROID_SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+            test -n "$candidate"
+            bin="$(dirname "$candidate")"
+          fi
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+          "$bin/sdkmanager" "emulator" "$image" >"$RUNNER_TEMP/leitor-sdk.log"
+          mkdir -p "$ANDROID_AVD_HOME"
+          "$bin/avdmanager" create avd --force -n "$avd_id" -k "$image" --device "pixel_5" <<< no >/dev/null
+          adb="$ANDROID_SDK_ROOT/platform-tools/adb"
+          emu="$ANDROID_SDK_ROOT/emulator/emulator"
+          "$emu" -accel-check
+          cleanup() {
+            "$adb" -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true
+            if [[ -n "${emulator_pid:-}" ]]; then kill "$emulator_pid" >/dev/null 2>&1 || true; fi
+            rm -f -- "$apk"
+          }
+          apk="$RUNNER_TEMP/leitor-android-review-lab/android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          trap cleanup EXIT
+          "$emu" -avd "$avd_id" -port 5556 -no-window -no-audio -no-snapshot -no-boot-anim -wipe-data -gpu swiftshader_indirect -accel on >"$RUNNER_TEMP/leitor-emulator.log" 2>&1 &
+          emulator_pid=$!
+          timeout 100 "$adb" -s "$ANDROID_SERIAL" wait-for-device
+          booted=0
+          for _ in {1..90}; do
+            if [[ "$("$adb" -s "$ANDROID_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; then booted=1; break; fi
+            sleep 2
+          done
+          [[ "$booted" == 1 ]]
+          "$adb" -s "$ANDROID_SERIAL" shell svc wifi disable
+          "$adb" -s "$ANDROID_SERIAL" shell svc data disable
+          "$adb" -s "$ANDROID_SERIAL" shell input keyevent 82
+          "$adb" -s "$ANDROID_SERIAL" install "$apk" >/dev/null
+          component="$("$adb" -s "$ANDROID_SERIAL" shell cmd package resolve-activity --brief "$LAB_APP_ID" | tail -n 1 | tr -d "\r")"
+          [[ "$component" == "$LAB_APP_ID/"* ]]
+          ui="$RUNNER_TEMP/leitor-ui.xml"
+          wait_marker() {
+            local expected="$1" result
+            for _ in {1..26}; do
+              rm -f -- "$ui"
+              if timeout 7 "$adb" -s "$ANDROID_SERIAL" shell uiautomator dump /data/local/tmp/leitor-ui.xml >/dev/null 2>&1; then
+                "$adb" -s "$ANDROID_SERIAL" exec-out cat /data/local/tmp/leitor-ui.xml >"$ui"
+                result="$(python3 - "$ui" "$expected" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          try:
+              root=ET.parse(sys.argv[1]).getroot()
+              values=[(node.get(a) or "").strip() for node in root.iter("node") for a in ("text", "content-desc")]
+              if any(t.startswith("LAB_FAIL") for t in values): print("FAIL")
+              elif sys.argv[2] in values: print("PASS")
+          except (OSError, ET.ParseError):
+              pass
+          PY
+                )"
+                case "$result" in
+                  FAIL) echo "Offline lab fixture returned FAIL"; return 1;;
+                  PASS) printf "%s\n" "$expected"; return 0;;
+                esac
+              fi
+              sleep 2
+            done
+            echo "Timed out waiting for expected offline lab phase"
+            return 1
+          }
+          "$adb" -s "$ANDROID_SERIAL" shell am start -W -n "$component" >/dev/null
+          wait_marker "LAB_REVIEW_WAIT review=1 pending=0 attempts=1"
+          first_pid="$("$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" | tr -d "\r")"
+          [[ "$first_pid" =~ ^[0-9]+$ ]]
+          "$adb" -s "$ANDROID_SERIAL" shell am force-stop "$LAB_APP_ID"
+          if "$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" >/dev/null 2>&1; then
+            echo "Offline lab process remained running after force-stop"; exit 1
+          fi
+          "$adb" -s "$ANDROID_SERIAL" shell am start -W -n "$component" >/dev/null
+          wait_marker "LAB_REVIEW_PASS review=1 pending=0 oldResends=0 freshAccepted=1"
+          second_pid="$("$adb" -s "$ANDROID_SERIAL" shell pidof "$LAB_APP_ID" | tr -d "\r")"
+          [[ "$second_pid" =~ ^[0-9]+$ && "$second_pid" != "$first_pid" ]]
+          echo "ANDROID_REVIEW_PERSISTENCE_PASS"
+      - name: Remover APK descartável
+        if: always()
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP/leitor-android-review-lab/android/app/build/outputs/apk/release/app-release.apk"
